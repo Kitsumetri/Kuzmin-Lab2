@@ -1,0 +1,14 @@
+# Python-generated files
+__pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info
+backup*
+depricated/
+experiment_out/
+Kuzmin-Lab1/
+
+# Virtual environments
+.venv
