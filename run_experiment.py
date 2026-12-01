@@ -81,10 +81,11 @@ warnings.filterwarnings("ignore")
 # ---------------------------------------------------------------------------
 # параметры задачи
 # ---------------------------------------------------------------------------
-ALPHA = 0.01
+ALPHA = 0.01                 # фиксированное значение для проверок
+ALPHA_LO, ALPHA_HI = 3e-4, 1e-1   # alpha_e ~ LogUniform: kappa(f) ~ 10 ... 3e3
 EPS_DEFAULT = 0.01
 RADIUS = 10.0
-KAPPA_LO, KAPPA_HI = 10.0, 1000.0
+KAPPA_LO, KAPPA_HI = 20.0, 1e4    # kappa(A) ~ 20 ... 10^4 (ниже 20 -- медленная зона для мини-батчей)
 SEED = 2281337
 E_MAIN = 100
 S_MAIN = 100
@@ -158,9 +159,11 @@ def physical_batch(b: int, m: int) -> int:
 # данные
 # ---------------------------------------------------------------------------
 def make_A(n: int, m: int, kappa_A: float, rng) -> np.ndarray:
+    if not np.isfinite(kappa_A) or kappa_A < 1.0:
+        raise ValueError(f"kappa_A должно быть >= 1, получено {kappa_A}")
     U, _ = np.linalg.qr(rng.normal(size=(m, m)))
     V, _ = np.linalg.qr(rng.normal(size=(n, n)))
-    s = np.logspace(0.0, -0.5 * np.log10(kappa_A), m)
+    s = np.logspace(0.0, -np.log10(kappa_A), m)
     return (U * s) @ V[:m, :]
 
 
@@ -182,11 +185,23 @@ def solve_socp(Ae, be, ae, alpha):
     return np.asarray(x.value).ravel()
 
 
+def _alpha_vec(alpha, E):
+    """alpha: скаляр или массив длины E -> массив (E,)."""
+    al = np.asarray(alpha, dtype=float)
+    if al.ndim == 0:
+        return np.full(E, float(al))
+    al = al.reshape(-1)
+    if al.size != E:
+        raise ValueError(f"alpha: ожидалось {E} значений, получено {al.size}")
+    return al
+
+
 def fval_all(A, b, a, alpha, X):
     """f для всех (E,S). Внутри (E,m,S), без einsum."""
     R = np.matmul(A, X.transpose(0, 2, 1)) - b[:, :, None]
+    al = _alpha_vec(alpha, X.shape[0])
     return (np.sum(np.sqrt(1.0 + R * R) - 1.0, axis=1)
-            + 0.5 * alpha * np.sum((X - a[:, None, :]) ** 2, axis=2))
+            + 0.5 * al[:, None] * np.sum((X - a[:, None, :]) ** 2, axis=2))
 
 
 def grad_all(A, b, a, alpha, X):
@@ -194,25 +209,41 @@ def grad_all(A, b, a, alpha, X):
     R = np.matmul(A, X.transpose(0, 2, 1)) - b[:, :, None]
     W = R / np.sqrt(1.0 + R * R)
     G = np.matmul(A.transpose(0, 2, 1), W)          # (E,n,S)
-    return G.transpose(0, 2, 1) + alpha * (X - a[:, None, :])
+    al = _alpha_vec(alpha, X.shape[0])
+    return G.transpose(0, 2, 1) + al[:, None, None] * (X - a[:, None, :])
 
 
-def make_data(n, m, E, alpha, seed, kappa_lo=KAPPA_LO, kappa_hi=KAPPA_HI):
+def make_data(n, m, E, seed=0, alpha=None,
+              alpha_lo=ALPHA_LO, alpha_hi=ALPHA_HI,
+              kappa_lo=KAPPA_LO, kappa_hi=KAPPA_HI):
+    """E примеров.
+
+    alpha=None  -- alpha_e ~ LogUniform[alpha_lo, alpha_hi] (разные задачи);
+    alpha=число -- одно и то же alpha для всех примеров;
+    alpha=массив -- явные значения длины E.
+    kappa(A) у каждого примера своя: LogUniform[kappa_lo, kappa_hi].
+    """
     rng = np.random.default_rng(seed)
-    A = np.empty((E, m, n))
     kappas = np.exp(rng.uniform(np.log(kappa_lo), np.log(kappa_hi), size=E))
+    if alpha is None:
+        alphas = np.exp(rng.uniform(np.log(alpha_lo), np.log(alpha_hi), size=E))
+    else:
+        alphas = _alpha_vec(alpha, E).copy()
+
+    A = np.empty((E, m, n))
     for e in range(E):
         A[e] = make_A(n, m, kappas[e], rng)
+
     x_true = rng.normal(size=(E, n))
     a = x_true + 0.5 * rng.normal(size=(E, n))
     b = np.matmul(A, x_true[..., None])[..., 0]
-    xs = np.empty_like(a)
-    fs = np.empty(E)
+    xs = np.empty_like(a)     # x*
+    fs = np.empty(E)          # f(x*)
     for e in range(E):
-        xs[e] = solve_socp(A[e], b[e], a[e], alpha)
-        fs[e] = fval_all(A[e:e + 1], b[e:e + 1], a[e:e + 1], alpha,
+        xs[e] = solve_socp(A[e], b[e], a[e], alphas[e])
+        fs[e] = fval_all(A[e:e + 1], b[e:e + 1], a[e:e + 1], alphas[e],
                          xs[e][None, None, :])[0, 0]
-    return A, a, b, xs, fs, kappas
+    return A, a, b, xs, fs, alphas, kappas
 
 
 def make_starts(xs, S, radius, rng):
@@ -247,6 +278,7 @@ def make_batch_sampler(M, seed=SEED, mode="auto"):
 def _active_grad(A, b, a, alpha, X, indices, active, m):
     E, S, n = X.shape
     batch = indices.shape[-1]
+    al = _alpha_vec(alpha, E)
     G = np.zeros((E, S, n))
     for e in range(E):
         s_act = np.flatnonzero(active[e])
@@ -259,12 +291,13 @@ def _active_grad(A, b, a, alpha, X, indices, active, m):
         w = r / np.sqrt(1.0 + r * r)
         G[e, s_act] = (m / batch) * np.matmul(
             Ab.transpose(0, 2, 1), w[..., None])[..., 0]
-        G[e, s_act] += alpha * (Xe - a[e])
+        G[e, s_act] += al[e] * (Xe - a[e])
     return G
 
 
 def _active_fval(A, b, a, alpha, X, active):
     E, S, n = X.shape
+    al = _alpha_vec(alpha, E)
     F = np.full((E, S), np.inf)
     for e in range(E):
         s_act = np.flatnonzero(active[e])
@@ -273,7 +306,7 @@ def _active_fval(A, b, a, alpha, X, active):
         Xe = X[e, s_act]
         R = Xe @ A[e].T - b[e]                      # (s,m)
         F[e, s_act] = (np.sum(np.sqrt(1.0 + R * R) - 1.0, axis=1)
-                       + 0.5 * alpha * np.sum((Xe - a[e]) ** 2, axis=1))
+                       + 0.5 * al[e] * np.sum((Xe - a[e]) ** 2, axis=1))
     return F
 
 
@@ -292,7 +325,8 @@ def run_lcm_stoch(A, b, a, xs, fs, alpha, X0, batch, seed=SEED, eps=EPS_DEFAULT,
                   max_iter=MAX_ITER_DEFAULT, record=False, *, batch_sampler=None):
     E, S, n = X0.shape
     M = A.shape[1]
-    L, mu = 1.0 + alpha, alpha
+    al = _alpha_vec(alpha, E)
+    L, mu = 1.0 + al, al
     lam, eta0, gamma0, beta = lcm_params(L, mu)
     X, Z = X0.copy(), X0.copy()
     sample = make_batch_sampler(M, seed) if batch_sampler is None else batch_sampler
@@ -302,23 +336,32 @@ def run_lcm_stoch(A, b, a, xs, fs, alpha, X0, batch, seed=SEED, eps=EPS_DEFAULT,
     F_last = np.full((E, S), np.inf)
     hist = []
     h = 1.0 / (2.0 * L)
+    # параметры, свои для каждого примера, разложенные по (E,S)
+    h_es = np.broadcast_to(h[:, None], (E, S))
+    lam_es = np.broadcast_to(lam[:, None], (E, S))
+    beta_es = np.broadcast_to(beta[:, None], (E, S))
+    glh_es = np.broadcast_to((gamma0 * L * h)[:, None], (E, S))
     k = -1
 
     for k in range(max_iter):
         if not active.any():
             break
         indices = sample(E, S, batch)
-        G = _active_grad(A, b, a, alpha, X, indices, active, M)
+        G = _active_grad(A, b, a, al, X, indices, active, M)
 
         Xa = X[active]
         Za = Z[active]
         Ga = G[active]
-        Ynew = Xa - h * Ga
-        Zn = beta * Za + (1.0 - beta) * Xa - (gamma0 * L * h) * Ga
-        X[active] = lam * Zn + (1.0 - lam) * Ynew
+        h_a = h_es[active][:, None]
+        lam_a = lam_es[active][:, None]
+        beta_a = beta_es[active][:, None]
+        glh_a = glh_es[active][:, None]
+        Ynew = Xa - h_a * Ga
+        Zn = beta_a * Za + (1.0 - beta_a) * Xa - glh_a * Ga
+        X[active] = lam_a * Zn + (1.0 - lam_a) * Ynew
         Z[active] = Zn
 
-        F = _active_fval(A, b, a, alpha, X, active)
+        F = _active_fval(A, b, a, al, X, active)
         F_last = np.where(active, F, F_last)
         fb = np.minimum(fb, F)
         it[active] += 1
@@ -336,14 +379,15 @@ def run_agd_stoch(A, b, a, xs, fs, alpha, X0, batch, seed=SEED,
                   record=False, *, batch_sampler=None):
     E, S, n = X0.shape
     M = A.shape[1]
-    L, mu = 1.0 + alpha, alpha
+    al = _alpha_vec(alpha, E)
+    L, mu = 1.0 + al, al
     tau = (np.sqrt(L) - np.sqrt(mu)) / (np.sqrt(L) + np.sqrt(mu))
 
     X = X0.copy()
     X_prev = X0.copy()
     sample = make_batch_sampler(M, seed) if batch_sampler is None else batch_sampler
 
-    F = fval_all(A, b, a, alpha, X)
+    F = fval_all(A, b, a, al, X)
     F = np.where(np.isfinite(F), F, np.inf)
     F_last = F.copy()
     fb = F.copy()
@@ -351,6 +395,8 @@ def run_agd_stoch(A, b, a, xs, fs, alpha, X0, batch, seed=SEED,
     it = np.zeros((E, S), dtype=int)
     hist = []
     h = 1.0 / (2.0 * L)
+    tau_es = np.broadcast_to(tau[:, None], (E, S))
+    h_es = np.broadcast_to(h[:, None], (E, S))
     Y = np.empty_like(X)
     k = -1
 
@@ -359,14 +405,14 @@ def run_agd_stoch(A, b, a, xs, fs, alpha, X0, batch, seed=SEED,
             break
 
         Xa = X[active]
-        Y[active] = Xa + tau * (Xa - X_prev[active])
+        Y[active] = Xa + tau_es[active][:, None] * (Xa - X_prev[active])
         indices = sample(E, S, batch)
-        G = _active_grad(A, b, a, alpha, Y, indices, active, M)
+        G = _active_grad(A, b, a, al, Y, indices, active, M)
 
         X_prev[active] = Xa
-        X[active] = Y[active] - h * G[active]
+        X[active] = Y[active] - h_es[active][:, None] * G[active]
 
-        F = _active_fval(A, b, a, alpha, X, active)
+        F = _active_fval(A, b, a, al, X, active)
         F_last = np.where(active, F, F_last)
         fb = np.minimum(fb, F)
         it[active] += 1
@@ -422,7 +468,8 @@ def load_data(n, m, data_dir):
     if key in DATA_CACHE:
         return DATA_CACHE[key]
     z = np.load(Path(data_dir) / f"n{n}_m{m}.npz")
-    out = (z["A"], z["a"], z["b"], z["xs"], z["fs"])
+    out = (z["A"], z["a"], z["b"], z["xs"], z["fs"],
+           z["alphas"], z["kappas"])
     DATA_CACHE[key] = out
     return out
 
@@ -432,7 +479,7 @@ def run_config(task):
      out_dir, eps, max_iter, sampling_mode, do_timing,
      task_idx, start_idx) = task
 
-    A, a, bvec, xs, fs = load_data(n, m, data_dir)
+    A, a, bvec, xs, fs, alphas, kappas = load_data(n, m, data_dir)
     X0 = make_starts(xs, S_MAIN, RADIUS, np.random.default_rng(SEED + 1000 + n))
 
     run = METHODS[method]
@@ -440,7 +487,7 @@ def run_config(task):
     # --- основной векторизованный прогон (E,S) -----------------------------
     w0 = time.perf_counter()
     c0 = time.process_time()
-    out = run(A, bvec, a, xs, fs, ALPHA, X0, b,
+    out = run(A, bvec, a, xs, fs, alphas, X0, b,
               seed=SEED, eps=eps, max_iter=max_iter,
               batch_sampler=make_batch_sampler(m, SEED, sampling_mode))
     cpu_full = time.process_time() - c0
@@ -457,9 +504,11 @@ def run_config(task):
     sl_e = slice(task_idx, task_idx + 1)
     X0_single = X0[sl_e, start_idx:start_idx + 1]
 
+    al_single = alphas[sl_e]
+
     def one_task():
         # свежий сэмплер на каждый запуск: повторы идентичны
-        return run(A[sl_e], bvec[sl_e], a[sl_e], xs[sl_e], fs[sl_e], ALPHA,
+        return run(A[sl_e], bvec[sl_e], a[sl_e], xs[sl_e], fs[sl_e], al_single,
                    X0_single, b, seed=SEED, eps=eps, max_iter=max_iter,
                    batch_sampler=make_batch_sampler(m, SEED, sampling_mode))
 
@@ -478,7 +527,7 @@ def run_config(task):
     X0_exp = X0[sl_e, :]
 
     def one_experiment():
-        return run(A[sl_e], bvec[sl_e], a[sl_e], xs[sl_e], fs[sl_e], ALPHA,
+        return run(A[sl_e], bvec[sl_e], a[sl_e], xs[sl_e], fs[sl_e], al_single,
                    X0_exp, b, seed=SEED, eps=eps, max_iter=max_iter,
                    batch_sampler=make_batch_sampler(m, SEED, sampling_mode))
 
@@ -510,10 +559,10 @@ def run_config(task):
         active_all = np.ones((E_MAIN, S_MAIN), bool)
 
         def f_grad():
-            return _active_grad(A, bvec, a, ALPHA, X0, idx, active_all, m)
+            return _active_grad(A, bvec, a, alphas, X0, idx, active_all, m)
 
         def f_fval():
-            return _active_fval(A, bvec, a, ALPHA, X0, active_all)
+            return _active_fval(A, bvec, a, alphas, X0, active_all)
 
         def f_grad_fval():
             return f_grad(), f_fval()
@@ -527,7 +576,7 @@ def run_config(task):
 
         # полная итерация: 5 итераций алгоритма, eps = -1 => не останавливается
         def f_step():
-            return run(A, bvec, a, xs, fs, ALPHA, X0, b, seed=SEED,
+            return run(A, bvec, a, xs, fs, alphas, X0, b, seed=SEED,
                        eps=-1.0, max_iter=TIMING_ITERS,
                        batch_sampler=make_batch_sampler(m, SEED, sampling_mode))
 
@@ -566,6 +615,12 @@ def run_config(task):
         "starts": int(S_MAIN),
         "eps": float(eps),
         "max_iter": int(max_iter),
+        "alpha_median": float(np.median(alphas)),
+        "alpha_min": float(np.min(alphas)),
+        "alpha_max": float(np.max(alphas)),
+        "kappa_A_median": float(np.median(kappas)),
+        "kappa_A_min": float(np.min(kappas)),
+        "kappa_A_max": float(np.max(kappas)),
         "it_mean": it_mean,
         "it_median": float(np.median(it)),
         "it_max": it_max,
@@ -658,11 +713,25 @@ def prepare_data(ns, m_rule, data_dir, rebuild=False):
         m = m_for(n, m_rule)
         path = data_dir / f"n{n}_m{m}.npz"
         if path.exists() and not rebuild:
-            print(f"данные: n={n:3d} m={m:3d}  (кэш {path})", flush=True)
-            continue
+            with np.load(path) as z:
+                fresh = (
+                    "alphas" in z.files and "kappas" in z.files
+                    and "kappa_lo" in z.files
+                    and float(z["kappa_lo"]) == KAPPA_LO
+                    and float(z["alpha_lo"]) == ALPHA_LO
+                )
+            if fresh:
+                print(f"данные: n={n:3d} m={m:3d}  (кэш {path})", flush=True)
+                continue
+            print(f"данные: n={n:3d} m={m:3d}  кэш устарел, пересоздаю",
+                  flush=True)
         t0 = time.perf_counter()
-        A, a, b, xs, fs, kappas = make_data(n, m, E_MAIN, ALPHA, SEED + n)
-        np.savez_compressed(path, A=A, a=a, b=b, xs=xs, fs=fs, kappas=kappas)
+        A, a, b, xs, fs, alphas, kappas = make_data(
+            n, m, E_MAIN, SEED + n)
+        np.savez_compressed(path, A=A, a=a, b=b, xs=xs, fs=fs,
+                            alphas=alphas, kappas=kappas,
+                            alpha_lo=ALPHA_LO, alpha_hi=ALPHA_HI,
+                            kappa_lo=KAPPA_LO, kappa_hi=KAPPA_HI)
         print(f"данные: n={n:3d} m={m:3d}  сгенерированы за "
               f"{time.perf_counter() - t0:.1f} c", flush=True)
 
@@ -708,6 +777,8 @@ def write_csv(rows, path):
     cols = [
         "method", "n", "m", "b", "batch", "sampling", "b_over_m",
         "is_full_batch", "is_full_size", "is_oversampled",
+        "alpha_median", "alpha_min", "alpha_max",
+        "kappa_A_median", "kappa_A_min", "kappa_A_max",
         "it_mean", "it_median", "it_max", "share_at_cap", "share_converged",
         "gap_mean", "n_loop_iter", "point_iters",
         "time_ms", "iter_time_ms", "time_full_ms", "time_full_wall_ms",
@@ -885,7 +956,11 @@ def main(argv=None):
         "workers": args.workers,
         "examples": E_MAIN,
         "starts": S_MAIN,
-        "alpha": ALPHA,
+        "alpha_loguniform": [ALPHA_LO, ALPHA_HI],
+        "kappa_A_loguniform": [KAPPA_LO, KAPPA_HI],
+        "conditioning_note": "alpha_e ~ LogUniform[3e-4, 1e-1] => "
+                             "kappa(f) = (1+alpha_e)/alpha_e ~ 1e1...3e3; "
+                             "kappa(A) ~ LogUniform[20, 1e4]",
         "eps": args.eps,
         "max_iter": args.max_iter,
         "m_rule": args.m_rule,

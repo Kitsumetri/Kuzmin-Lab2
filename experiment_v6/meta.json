@@ -1,0 +1,67 @@
+{
+ "created": "2026-12-01 13:34:22",
+ "host": "MacBook-Pro-Kitsu.local",
+ "argv": [
+  "run_experiment.py",
+  "--workers",
+  "8",
+  "--rebuild-data",
+  "--out",
+  "experiment_v6",
+  "--json",
+  "main_experiment_v6.json"
+ ],
+ "python": "3.14.10",
+ "numpy": "2.5.5",
+ "physical_cores": 8,
+ "logical_cores": 8,
+ "workers": 8,
+ "examples": 100,
+ "starts": 100,
+ "alpha_loguniform": [
+  0.0003,
+  0.1
+ ],
+ "kappa_A_loguniform": [
+  20.0,
+  10000.0
+ ],
+ "conditioning_note": "alpha_e ~ LogUniform[3e-4, 1e-1] => kappa(f) = (1+alpha_e)/alpha_e ~ 1e1...3e3; kappa(A) ~ LogUniform[20, 1e4]",
+ "eps": 0.01,
+ "max_iter": 2000,
+ "m_rule": "half",
+ "sampling": "per-batch: n/2=auto(full), n/2+rep=with",
+ "tag": "",
+ "data_dir": "experiment_data",
+ "batch_labels": [
+  "1",
+  "n/10",
+  "n/5",
+  "n/2",
+  "n/2+rep",
+  "n"
+ ],
+ "n_values": [
+  10,
+  20,
+  30,
+  40,
+  50,
+  60,
+  70,
+  80,
+  90,
+  100
+ ],
+ "methods": [
+  "LC-M",
+  "AGD"
+ ],
+ "timing_iters": 5,
+ "micro_repeats": 7,
+ "run_repeats": 3,
+ "single_task": 9,
+ "single_start": 74,
+ "cpu_affinity": "не пиннится (macOS); один процесс на физическое ядро",
+ "note": "time_full_ms/cpu = process_time/(E*S); T_mean_* = it_mean * per-iteration ms (на задачу); все сырые повторы — в timing_raw.json"
+}
